@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="ca">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Brúixola de carretera</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#24282c;color:#f5f3ea;font-family:system-ui,sans-serif}
+canvas{display:block;width:100%;height:100%}
+#info{position:fixed;left:0;right:0;top:0;padding:calc(env(safe-area-inset-top) + 16px) 16px;text-align:center;font-size:18px}
+#road{font-size:26px;font-weight:700;background:#14663f;border:3px solid #f5f3ea;border-radius:10px;padding:6px 14px;display:inline-block;margin-bottom:8px}
+#go{position:fixed;left:24px;right:24px;bottom:calc(env(safe-area-inset-bottom) + 24px);padding:18px;font:700 20px system-ui;border:0;border-radius:12px;background:#ffc52e;color:#1d1d1d}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="info"><div id="road">Brúixola de carretera</div><div id="msg">Prem el botó i dona permís d’ubicació i moviment.</div></div>
+<button id="go">Començar</button>
+<script>
+const $=id=>document.getElementById(id), R=6371000, rad=Math.PI/180;
+let pos=null, ways=[], fetchedAt=null, busy=false, lastTry=0;
+let compass=null, course=null, prev=null, shown=0, path=[];
+
+const xy=(p,o)=>({x:(p.lon-o.lon)*rad*R*Math.cos(o.lat*rad), y:(p.lat-o.lat)*rad*R});
+const dist=(a,b)=>Math.hypot(xy(a,b).x,xy(a,b).y);
+const brg=(a,b)=>{const v=xy(b,a);return (Math.atan2(v.x,v.y)/rad+360)%360};
+const diff=(a,b)=>((a-b+540)%360)-180;
+const say=t=>$('msg').textContent=t;
+
+async function load(){
+  if(busy||Date.now()-lastTry<8000) return;
+  busy=true; lastTry=Date.now();
+  const q=`[out:json][timeout:15];way(around:500,${pos.lat},${pos.lon})[highway~"^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street|service|track|motorway_link|trunk_link|primary_link|secondary_link|tertiary_link)$"];out geom;`;
+  try{
+    const r=await fetch('https://overpass-api.de/api/interpreter',{method:'POST',body:new URLSearchParams({data:q})});
+    if(!r.ok) throw 0;
+    ways=(await r.json()).elements; fetchedAt={...pos};
+  }catch(e){say('No puc baixar el mapa. Ho torno a provar…')}
+  busy=false;
+}
+
+// Troba la carretera on ets i segueix-la uns metres endavant
+function follow(){
+  const head=course??compass??0;
+  let best=null;
+  for(const w of ways) for(let i=0;i<w.geometry.length-1;i++){
+    const a=xy(w.geometry[i],pos), b=xy(w.geometry[i+1],pos);
+    const dx=b.x-a.x, dy=b.y-a.y;
+    const t=Math.max(0,Math.min(1,-(a.x*dx+a.y*dy)/(dx*dx+dy*dy||1)));
+    const d=Math.hypot(a.x+t*dx,a.y+t*dy);
+    const ang=Math.abs(diff(brg(w.geometry[i],w.geometry[i+1]),head));
+    const score=d+Math.min(ang,180-ang)*0.3;
+    if(d<50&&(!best||score<best.score)) best={w,i,t,d,score,fwd:ang<=90};
+  }
+  if(!best){path=[];return null}
+  let {w,i,fwd}=best;
+  const A=w.geometry[i], B=w.geometry[i+1];
+  const pts=[{lat:A.lat+(B.lat-A.lat)*best.t, lon:A.lon+(B.lon-A.lon)*best.t}];
+  let idx=fwd?i+1:i, len=0, used=new Set([w.id]);
+  while(len<250){
+    const step=fwd?1:-1;
+    while(w.geometry[idx]&&len<250){
+      len+=dist(pts.at(-1),w.geometry[idx]); pts.push(w.geometry[idx]); idx+=step;
+    }
+    if(len>=250) break;
+    // final del tram: tria la continuació més recta
+    const end=pts.at(-1), inb=brg(pts.at(-2),end);
+    let next=null;
+    for(const o of ways){
+      if(used.has(o.id)) continue;
+      o.geometry.forEach((p,j)=>{
+        if(p.lat!==end.lat||p.lon!==end.lon) return;
+        for(const s of [1,-1]){
+          const n=o.geometry[j+s]; if(!n) continue;
+          let turn=Math.abs(diff(brg(end,n),inb));
+          if(o.tags?.name&&o.tags.name===w.tags?.name) turn-=30;
+          if(!next||turn<next.turn) next={o,idx:j+s,fwd:s===1,turn};
+        }
+      });
+    }
+    if(!next) break;
+    ({o:w,idx,fwd}=next); used.add(w.id);
+  }
+  path=pts;
+  return best.w.tags?.ref||best.w.tags?.name||'Carretera sense nom';
+}
+
+// Punt de la ruta a uns metres endavant
+function target(m){
+  let len=0;
+  for(let i=1;i<path.length;i++){len+=dist(path[i-1],path[i]); if(len>=m) return path[i]}
+  return path.at(-1);
+}
+
+function draw(){
+  const c=$('c'), g=c.getContext('2d'), k=devicePixelRatio||1;
+  const W=c.clientWidth, H=c.clientHeight;
+  if(c.width!==W*k){c.width=W*k;c.height=H*k}
+  g.setTransform(k,0,0,k,0,0); g.clearRect(0,0,W,H);
+  const heading=compass??course??0, cx=W/2, cy=H*0.68, s=H/300;
+  if(path.length>1){
+    g.save(); g.translate(cx,cy); g.rotate(-heading*rad);
+    g.lineCap=g.lineJoin='round';
+    for(const [wd,col,dash] of [[54,'#f5f3ea',[]],[46,'#555b61',[]],[4,'#ffc52e',[18,16]]]){
+      g.beginPath(); path.forEach((p,i)=>{const v=xy(p,pos); g[i?'lineTo':'moveTo'](v.x*s,-v.y*s)});
+      g.lineWidth=wd; g.strokeStyle=col; g.setLineDash(dash); g.stroke();
+    }
+    g.restore();
+    shown+=diff(diff(brg(pos,target(35)),heading),shown)*0.15;
+    g.save(); g.translate(cx,H*0.45); g.rotate(shown*rad);
+    g.beginPath();
+    [[0,-90],[62,0],[24,0],[24,75],[-24,75],[-24,0],[-62,0]].forEach((p,i)=>g[i?'lineTo':'moveTo'](...p));
+    g.closePath(); g.fillStyle='#ffc52e'; g.strokeStyle='#1d1d1d'; g.lineWidth=5; g.fill(); g.stroke();
+    g.restore();
+  }
+  g.beginPath(); g.arc(cx,cy,10,0,7); g.fillStyle='#3ea6ff'; g.fill();
+  requestAnimationFrame(draw);
+}
+
+function orient(e){
+  let h=null;
+  if(e.webkitCompassHeading!=null) h=e.webkitCompassHeading;
+  else if(e.absolute&&e.alpha!=null) h=360-e.alpha;
+  if(h!=null) compass=(h+(screen.orientation?.angle||0))%360;
+}
+
+$('go').onclick=async()=>{
+  $('go').remove();
+  try{ if(window.DeviceOrientationEvent?.requestPermission) await DeviceOrientationEvent.requestPermission(); }catch(e){}
+  addEventListener('deviceorientationabsolute',orient);
+  addEventListener('deviceorientation',orient);
+  navigator.wakeLock?.request('screen').catch(()=>{});
+  if(!navigator.geolocation) return say('Aquest navegador no té GPS.');
+  say('Buscant el GPS…');
+  navigator.geolocation.watchPosition(async p=>{
+    pos={lat:p.coords.latitude,lon:p.coords.longitude};
+    if(p.coords.speed>1.5&&p.coords.heading!=null) course=p.coords.heading;
+    else if(prev&&dist(prev,pos)>8) course=brg(prev,pos);
+    if(!prev||dist(prev,pos)>8) prev=pos;
+    if(!fetchedAt||dist(fetchedAt,pos)>200) await load();
+    if(!fetchedAt) return;
+    const name=follow();
+    $('road').textContent=name||'Fora de carretera';
+    say(name?'Segueix la fletxa':'Acosta’t a una carretera.');
+  },e=>say(e.code===1?'Activa el permís d’ubicació i recarrega.':'No trobo el GPS. Prova a l’aire lliure.'),
+  {enableHighAccuracy:true,maximumAge:1000});
+  draw();
+};
+</script>
+</body>
+</html>
